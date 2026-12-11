@@ -1,4 +1,5 @@
 import argparse
+import sys
 import os
 import json
 import uvicorn # type: ignore
@@ -8,6 +9,10 @@ from starlette.responses import JSONResponse, Response, RedirectResponse # type:
 from starlette.middleware import Middleware # type: ignore
 from mcp.server import Server # type: ignore
 from mcp.server.sse import SseServerTransport # type: ignore
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager # type: ignore
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette._utils import get_route_path
+from urllib.parse import urlsplit
 from starlette.requests import Request # type: ignore
 from dotenv import load_dotenv # type: ignore
 
@@ -83,7 +88,10 @@ from modules.playlist import (
     playlist_remove_from,
     playlist_edit,
     playlist_upload_poster,
-    playlist_copy_to_user
+    playlist_copy_to_user,
+    playlist_get_smart_filter_options,
+    playlist_create_smart,
+    playlist_edit_smart_filters
 )
 # Collection module functions
 from modules.collection import (
@@ -97,12 +105,15 @@ from modules.collection import (
 from modules.media import (
     media_search,
     media_get_details,
+    media_set_watched_status,
     media_edit_metadata,
     media_delete,
     media_get_artwork,
     media_set_artwork,
     media_list_available_artwork  
 )  
+from modules.watchlist import watchlist_list, watchlist_search, watchlist_add, watchlist_remove
+
 # Client module functions
 from modules.client import (
     client_list, 
@@ -178,8 +189,8 @@ class OAuthMiddleware:
         print(f"[OAuth] Request: {request.method} {request.url.path}")
         
         # Skip OAuth for discovery and auth flow endpoints
-        skip_paths = ["/.well-known/", "/authorize", "/token"]
-        if any(request.url.path.startswith(p) for p in skip_paths):
+        route_path = get_route_path(scope)
+        if route_path.startswith("/.well-known/") or route_path in ("/authorize", "/token"):
             print(f"[OAuth] Skipping auth for {request.url.path}")
             await self.app(scope, receive, send)
             return
@@ -207,17 +218,17 @@ class OAuthMiddleware:
         try:
             # Validate token
             print(f"[OAuth] Validating token...")
-            payload = validate_token(token)
-            print(f"[OAuth] Token valid! User: {payload.get('sub', 'unknown')}")
+            payload = await validate_token(token)
+            print("[OAuth] Token valid")
             # Store user info in request state
             scope["oauth_user"] = payload
             await self.app(scope, receive, send)
-        except ValueError as e:
-            print(f"[OAuth] Token validation failed: {e}")
+        except ValueError:
+            print("[OAuth] Token validation failed")
             response = Response(
                 status_code=401,
                 headers={"WWW-Authenticate": get_www_authenticate_header()},
-                content=f"Invalid token: {str(e)}"
+                content="Invalid token"
             )
             await response(scope, receive, send)
 
@@ -261,112 +272,208 @@ async def handle_authorization_server_metadata(request: Request):
         return JSONResponse({"error": f"Failed to connect to Authentik: {str(e)}"}, status_code=502)
 
 
+def _build_oauth_extras():
+    """Build the OAuth discovery/proxy routes and auth middleware shared by every
+    network transport. No-ops (returns empty lists) when OAuth isn't enabled, so
+    callers can unconditionally extend their own routes/middleware with these.
+    """
+    routes = []
+    middleware = []
+
+    if not oauth_config.enabled:
+        return routes, middleware
+
+    async def handle_authorize_redirect(request: Request):
+        """Redirect /authorize to Authentik's authorization endpoint."""
+        import aiohttp
+        # Get Authentik's authorize endpoint
+        discovery_url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(discovery_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        metadata = await resp.json()
+                        auth_endpoint = metadata.get("authorization_endpoint")
+                        # Forward all query params to Authentik
+                        query_string = request.url.query
+                        redirect_url = f"{auth_endpoint}?{query_string}" if query_string else auth_endpoint
+                        return RedirectResponse(url=redirect_url, status_code=302)
+        except Exception as e:
+            return JSONResponse({"error": f"Failed to redirect to Authentik: {str(e)}"}, status_code=502)
+        return JSONResponse({"error": "Could not determine authorization endpoint"}, status_code=502)
+
+    async def handle_token_proxy(request: Request):
+        """Proxy /token requests to Authentik's token endpoint."""
+        import aiohttp
+
+        # Get Authentik's token endpoint
+        discovery_url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(discovery_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status == 200:
+                        metadata = await resp.json()
+                        token_endpoint = metadata.get("token_endpoint")
+                        # Forward the token request to Authentik
+                        body = await request.body()
+                        headers = {k: v for k, v in request.headers.items()
+                                  if k.lower() in ['content-type', 'authorization']}
+                        async with session.post(token_endpoint, data=body, headers=headers) as token_resp:
+                            content = await token_resp.text()
+                            print(f"[Token] Response status: {token_resp.status}")
+                            response_headers = {
+                                "Content-Type": token_resp.headers.get("Content-Type", "application/json"),
+                            }
+                            return Response(
+                                content=content,
+                                status_code=token_resp.status,
+                                headers=response_headers
+                            )
+        except Exception as e:
+            return JSONResponse({"error": f"Failed to proxy token request: {str(e)}"}, status_code=502)
+        return JSONResponse({"error": "Could not determine token endpoint"}, status_code=502)
+
+    routes.extend([
+        Route("/.well-known/oauth-protected-resource",
+              endpoint=handle_protected_resource_metadata),
+        Route("/.well-known/oauth-authorization-server",
+              endpoint=handle_authorization_server_metadata),
+        Route("/authorize", endpoint=handle_authorize_redirect),
+        Route("/token", endpoint=handle_token_proxy, methods=["POST", "OPTIONS"]),
+    ])
+    middleware.append(Middleware(OAuthMiddleware))
+
+    return routes, middleware
+
+
+def _transport_security_settings() -> TransportSecuritySettings:
+    """DNS-rebinding protection shared by the SSE and Streamable HTTP transports.
+
+    Loopback is always allowed; the public hostname comes from --server-url /
+    MCP_SERVER_URL, and MCP_ALLOWED_HOSTS / MCP_ALLOWED_ORIGINS add extras (e.g. a
+    LAN IP or reverse-proxy name). Origin is only checked when a browser sends one.
+    """
+    public_url = urlsplit(oauth_config.server_url or "")
+    hosts = ["127.0.0.1:*", "127.0.0.1", "localhost:*", "localhost", "[::1]:*", "[::1]"]
+    origins = ["http://127.0.0.1:*", "http://localhost:*"]
+    if public_url.netloc:
+        hosts.append(public_url.netloc)
+        origins.append(f"{public_url.scheme}://{public_url.netloc}")
+    hosts.extend(x.strip() for x in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if x.strip())
+    origins.extend(x.strip() for x in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",") if x.strip())
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
+    )
+
+
+class _SSEASGIApp:
+    """Raw ASGI endpoint for the SSE stream (see _StreamableHTTPASGIApp for why a
+    class instance rather than a function).
+
+    When Host/Origin validation fails, connect_sse sends the 421/403 itself and
+    then raises ValueError to abort. Swallow that only after a response has
+    started, so genuine errors still propagate.
+    """
+
+    def __init__(self, sse: SseServerTransport, mcp_server: Server):
+        self.sse = sse
+        self.mcp_server = mcp_server
+
+    async def __call__(self, scope, receive, send) -> None:
+        response_started = False
+
+        async def tracking_send(message):
+            nonlocal response_started
+            response_started = True
+            await send(message)
+
+        try:
+            async with self.sse.connect_sse(scope, receive, tracking_send) as (read_stream, write_stream):
+                await self.mcp_server.run(
+                    read_stream,
+                    write_stream,
+                    self.mcp_server.create_initialization_options(),
+                )
+        except ValueError:
+            if not response_started:
+                raise
+
+
 def create_starlette_app(mcp_server: Server, debug: bool = False):
     """Create a Starlette application that can serve the provided mcp server with SSE."""
-    sse = SseServerTransport("/messages/")
-
-    async def handle_sse(request: Request) -> None:
-        async with sse.connect_sse(
-            request.scope,
-            request.receive,
-            request._send,  # noqa: SLF001
-        ) as (read_stream, write_stream):
-            await mcp_server.run(
-                read_stream,
-                write_stream,
-                mcp_server.create_initialization_options(),
-            )
-        return Response()
+    sse = SseServerTransport("/messages/", security_settings=_transport_security_settings())
 
     # Build routes
     routes = [
-        Route("/sse", endpoint=handle_sse),
+        # GET only: clients configured with the /sse URL probe it with a Streamable
+        # HTTP POST first and rely on the 405 to fall back to classic SSE.
+        Route("/sse", endpoint=_SSEASGIApp(sse, mcp_server), methods=["GET"]),
         Mount("/messages/", app=sse.handle_post_message),
     ]
-    
-    # Add OAuth discovery endpoints if enabled
-    if oauth_config.enabled:
-        async def handle_authorize_redirect(request: Request):
-            """Redirect /authorize to Authentik's authorization endpoint."""
-            import aiohttp
-            # Get Authentik's authorize endpoint
-            discovery_url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(discovery_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                        if resp.status == 200:
-                            metadata = await resp.json()
-                            auth_endpoint = metadata.get("authorization_endpoint")
-                            # Forward all query params to Authentik
-                            query_string = request.url.query
-                            redirect_url = f"{auth_endpoint}?{query_string}" if query_string else auth_endpoint
-                            return RedirectResponse(url=redirect_url, status_code=302)
-            except Exception as e:
-                return JSONResponse({"error": f"Failed to redirect to Authentik: {str(e)}"}, status_code=502)
-            return JSONResponse({"error": "Could not determine authorization endpoint"}, status_code=502)
-        
-        async def handle_token_proxy(request: Request):
-            """Proxy /token requests to Authentik's token endpoint."""
-            import aiohttp
-            
-            # Get Authentik's token endpoint
-            discovery_url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(discovery_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                        if resp.status == 200:
-                            metadata = await resp.json()
-                            token_endpoint = metadata.get("token_endpoint")
-                            # Forward the token request to Authentik
-                            body = await request.body()
-                            headers = {k: v for k, v in request.headers.items() 
-                                      if k.lower() in ['content-type', 'authorization']}
-                            async with session.post(token_endpoint, data=body, headers=headers) as token_resp:
-                                content = await token_resp.text()
-                                print(f"[Token] Response status: {token_resp.status}")
-                                print(f"[Token] Response content (full): {content}")
-                                response_headers = {
-                                    "Content-Type": token_resp.headers.get("Content-Type", "application/json"),
-                                }
-                                return Response(
-                                    content=content,
-                                    status_code=token_resp.status,
-                                    headers=response_headers
-                                )
-            except Exception as e:
-                return JSONResponse({"error": f"Failed to proxy token request: {str(e)}"}, status_code=502)
-            return JSONResponse({"error": "Could not determine token endpoint"}, status_code=502)
-        
-        routes.extend([
-            Route("/.well-known/oauth-protected-resource", 
-                  endpoint=handle_protected_resource_metadata),
-            Route("/.well-known/oauth-authorization-server", 
-                  endpoint=handle_authorization_server_metadata),
-            Route("/authorize", endpoint=handle_authorize_redirect),
-            Route("/token", endpoint=handle_token_proxy, methods=["POST", "OPTIONS"]),
-        ])
-    
-    # Build middleware stack
-    middleware = []
 
-    if oauth_config.enabled:
-        middleware.append(Middleware(OAuthMiddleware))
-    
+    oauth_routes, middleware = _build_oauth_extras()
+    routes.extend(oauth_routes)
+
     return Starlette(
         debug=debug,
         routes=routes,
         middleware=middleware,
     )
 
+
+class _StreamableHTTPASGIApp:
+    """Thin ASGI wrapper around a StreamableHTTPSessionManager.
+
+    Must be a class instance (not a plain function) so Starlette's Route treats
+    it as a raw ASGI sub-application instead of wrapping it as a
+    request->response handler restricted to GET (see starlette.routing.Route.__init__:
+    it only takes the ASGI-app branch for non function/method endpoints).
+    """
+
+    def __init__(self, session_manager: StreamableHTTPSessionManager):
+        self.session_manager = session_manager
+
+    async def __call__(self, scope, receive, send) -> None:
+        await self.session_manager.handle_request(scope, receive, send)
+
+
+def create_streamable_http_app(mcp_server: Server, debug: bool = False, path: str = "/mcp"):
+    """Create a Starlette application that can serve the provided mcp server with
+    Streamable HTTP — a single endpoint, unlike SSE's /sse + /messages/ pair, so it
+    doesn't embed any root-relative URL in its responses and can be mounted behind a
+    reverse proxy at an arbitrary path prefix.
+    """
+    session_manager = StreamableHTTPSessionManager(
+        app=mcp_server,
+        security_settings=_transport_security_settings(),
+    )
+
+    # Keep legacy SSE available while clients migrate to Streamable HTTP.
+    routes = [
+        Route(path, endpoint=_StreamableHTTPASGIApp(session_manager)),
+        *create_starlette_app(mcp_server, debug=debug).routes,
+    ]
+    _, middleware = _build_oauth_extras()
+
+    return Starlette(
+        debug=debug,
+        routes=routes,
+        middleware=middleware,
+        lifespan=lambda app: session_manager.run(),
+    )
+
 def main():
     """Main entry point for the Plex MCP Server."""
     if env_loaded:
-        print("Successfully loaded environment variables from .env file")
+        print("Successfully loaded environment variables from .env file", file=sys.stderr)
     
     # Setup command line arguments
     parser = argparse.ArgumentParser(description='Run Plex MCP Server')
-    parser.add_argument('--transport', choices=['stdio', 'sse', 'streamable-http'], default='streamable-http',
-                        help='Transport method to use (stdio, sse, or streamable-http)')
+    parser.add_argument('--transport', choices=['stdio', 'sse', 'streamable-http'],
+                        default=os.environ.get('MCP_TRANSPORT', 'streamable-http'),
+                        help='Transport method (default: MCP_TRANSPORT, otherwise streamable-http)')
     parser.add_argument('--host', default='0.0.0.0', help='Host to bind to (for SSE)')
     parser.add_argument('--port', type=int, default=3001, help='Port to listen on (for SSE)')
     parser.add_argument('--debug', action='store_true', help='Enable debug mode')
@@ -385,8 +492,12 @@ def main():
                         help='OAuth issuer URL (e.g., Authentik provider URL)')
     parser.add_argument('--server-url', default=os.environ.get('MCP_SERVER_URL'),
                         help='Public server URL for OAuth callbacks')
+    parser.add_argument('--oauth-audience', default=os.environ.get('MCP_OAUTH_AUDIENCE'),
+                        help='Expected token audience (your OAuth client ID); unset disables the check')
 
     args = parser.parse_args()
+    if args.transport not in ('stdio', 'sse', 'streamable-http'):
+        parser.error('MCP_TRANSPORT must be stdio, sse, or streamable-http')
 
     # Apply configuration updates to modules
     # This ensures that both CLI args and environment variables (loaded above)
@@ -407,35 +518,34 @@ def main():
         os.environ['MCP_OAUTH_ISSUER'] = args.oauth_issuer
     if args.server_url:
         os.environ['MCP_SERVER_URL'] = args.server_url
-        
+    if args.oauth_audience:
+        os.environ['MCP_OAUTH_AUDIENCE'] = args.oauth_audience
+
     # Refresh OAuth configuration to pick up any CLI overrides or late-loaded environment variables
     oauth_config.reload()
         
     # Initialize and run the server
-    print(f"Starting Plex MCP Server with {args.transport} transport...")
+    print(f"Starting Plex MCP Server with {args.transport} transport...", file=sys.stderr)
     
     # Configuration status
-    masked_token = f"{args.plex_token[:4]}...{args.plex_token[-4:]}" if args.plex_token and len(args.plex_token) > 8 else "Not set"
     if not args.plex_url or not args.plex_token:
-        print("Warning: Missing Plex configuration. Set PLEX_URL/PLEX_TOKEN via args or .env")
+        print("Warning: Missing Plex configuration. Set PLEX_URL/PLEX_TOKEN via args or .env", file=sys.stderr)
     
     if args.transport == 'stdio':
         # Run with stdio transport (original method)
         mcp.run(transport='stdio')
     elif args.transport == 'streamable-http':
-        # Run with streamable HTTP transport (modern MCP transport, /mcp endpoint)
-        print(f"Starting Streamable HTTP server on http://{args.host}:{args.port}")
-        print("Access the MCP endpoint at /mcp")
-        # Disable DNS rebinding protection so the server accepts requests from
-        # any host (required when binding to 0.0.0.0 for network/Docker access)
-        mcp.settings.transport_security = None
-        uvicorn.run(mcp.streamable_http_app(), host=args.host, port=args.port)
+        mcp_server = mcp._mcp_server  # Access the underlying MCP server
+        starlette_app = create_streamable_http_app(mcp_server, debug=args.debug)
+        print(f"Starting Streamable HTTP server on http://{args.host}:{args.port}", file=sys.stderr)
+        print("Access the MCP endpoint at /mcp", file=sys.stderr)
+        uvicorn.run(starlette_app, host=args.host, port=args.port)
     else:
-        # Run with SSE transport (legacy)
+        # Run with SSE transport
         mcp_server = mcp._mcp_server  # Access the underlying MCP server
         starlette_app = create_starlette_app(mcp_server, debug=args.debug)
-        print(f"Starting SSE server on http://{args.host}:{args.port}")
-        print("Access the SSE endpoint at /sse")
+        print(f"Starting SSE server on http://{args.host}:{args.port}", file=sys.stderr)
+        print("Access the SSE endpoint at /sse", file=sys.stderr)
         uvicorn.run(starlette_app, host=args.host, port=args.port)
 
 if __name__ == "__main__":

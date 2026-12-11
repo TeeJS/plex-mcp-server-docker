@@ -1,5 +1,8 @@
 from modules import mcp, connect_to_plex
-from typing import List
+from modules.profiles import server_for_user
+from typing import List, Optional
+import asyncio
+from plexapi import utils
 from plexapi.playlist import Playlist # type: ignore
 from plexapi.exceptions import NotFound, BadRequest  # type: ignore
 import os
@@ -7,17 +10,24 @@ import requests
 import base64
 import json
 
+def _playlist_by_id(plex, playlist_id):
+    # Resolve only among the selected user's playlists, never arbitrary media IDs.
+    return next((item for item in plex.playlists()
+                 if str(item.ratingKey) == str(playlist_id)), None)
+
+
 # Functions for playlists and collections
 @mcp.tool()
-async def playlist_list(library_name: str = None, content_type: str = None) -> str:
+async def playlist_list(library_name: str = None, content_type: str = None, username: str = None) -> str:
     """List all playlists on the Plex server.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         library_name: Optional library name to filter playlists from
         content_type: Optional content type to filter playlists (audio, video, photo)
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         playlists = []
         
         # Filter by content type if specified
@@ -67,17 +77,18 @@ async def playlist_list(library_name: str = None, content_type: str = None) -> s
         return json.dumps({"error": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_create(playlist_title: str, item_titles: List[str], library_name: str = None, summary: str = None) -> str:
+async def playlist_create(playlist_title: str, item_titles: List[str], library_name: str = None, summary: str = None, username: str = None) -> str:
     """Create a new playlist with specified items.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         playlist_title: Title for the new playlist
         item_titles: List of media titles to include in the playlist
         library_name: Optional library name to limit search to
         summary: Optional summary description for the playlist
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         items = []
         
         # Search for items in all libraries or specific library
@@ -115,17 +126,18 @@ async def playlist_create(playlist_title: str, item_titles: List[str], library_n
         return json.dumps({"status": "error", "message": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_edit(playlist_title: str = None, playlist_id: int = None, new_title: str = None, new_summary: str = None) -> str:
+async def playlist_edit(playlist_title: str = None, playlist_id: int = None, new_title: str = None, new_summary: str = None, username: str = None) -> str:
     """Edit a playlist's details such as title and summary.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         playlist_title: Title of the playlist to edit (optional if playlist_id is provided)
         playlist_id: ID of the playlist to edit (optional if playlist_title is provided)
         new_title: Optional new title for the playlist
         new_summary: Optional new summary for the playlist
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         
         # Validate that at least one identifier is provided
         if not playlist_id and not playlist_title:
@@ -140,11 +152,11 @@ async def playlist_edit(playlist_title: str = None, playlist_id: int = None, new
             try:
                 # Try fetching by ratingKey first
                 try:
-                    playlist = plex.fetchItem(playlist_id)
+                    playlist = _playlist_by_id(plex, playlist_id)
                 except:
                     # If that fails, try finding by key in all playlists
                     all_playlists = plex.playlists()
-                    playlist = next((p for p in all_playlists if p.ratingKey == playlist_id), None)
+                    playlist = next((p for p in all_playlists if str(p.ratingKey) == str(playlist_id)), None)
                 
                 if not playlist:
                     return json.dumps({"error": f"Playlist with ID '{playlist_id}' not found"}, indent=4)
@@ -207,17 +219,18 @@ async def playlist_edit(playlist_title: str = None, playlist_id: int = None, new
         return json.dumps({"error": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_upload_poster(playlist_title: str = None, playlist_id: int = None, poster_url: str = None, poster_filepath: str = None) -> str:
+async def playlist_upload_poster(playlist_title: str = None, playlist_id: int = None, poster_url: str = None, poster_filepath: str = None, username: str = None) -> str:
     """Upload a poster image for a playlist.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         playlist_title: Title of the playlist to set poster for (optional if playlist_id is provided)
         playlist_id: ID of the playlist to set poster for (optional if playlist_title is provided)
         poster_url: URL to an image to use as poster
         poster_filepath: Local file path to an image to use as poster
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         
         # Validate that at least one identifier is provided
         if not playlist_id and not playlist_title:
@@ -235,11 +248,11 @@ async def playlist_upload_poster(playlist_title: str = None, playlist_id: int = 
             try:
                 # Try fetching by ratingKey first
                 try:
-                    playlist = plex.fetchItem(playlist_id)
+                    playlist = _playlist_by_id(plex, playlist_id)
                 except:
                     # If that fails, try finding by key in all playlists
                     all_playlists = plex.playlists()
-                    playlist = next((p for p in all_playlists if p.ratingKey == playlist_id), None)
+                    playlist = next((p for p in all_playlists if str(p.ratingKey) == str(playlist_id)), None)
                 
                 if not playlist:
                     return json.dumps({"error": f"Playlist with ID '{playlist_id}' not found"}, indent=4)
@@ -306,16 +319,18 @@ async def playlist_upload_poster(playlist_title: str = None, playlist_id: int = 
         return json.dumps({"error": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_copy_to_user(playlist_title: str = None, playlist_id: int = None, username: str = None) -> str:
+async def playlist_copy_to_user(playlist_title: str = None, playlist_id: int = None, username: str = None, source_username: str = None) -> str:
     """Copy a playlist to another user account.
     
     Args:
         playlist_title: Title of the playlist to copy (optional if playlist_id is provided)
         playlist_id: ID of the playlist to copy (optional if playlist_title is provided)
-        username: Username of the user to copy the playlist to
+        username: Destination username or profile title.
+        source_username: Optional source username or profile title; defaults to the configured account.
     """
     try:
-        plex = connect_to_plex()
+        admin = connect_to_plex()
+        plex = server_for_user(admin, username=source_username)
         
         # Validate that at least one identifier is provided
         if not playlist_id and not playlist_title:
@@ -332,11 +347,11 @@ async def playlist_copy_to_user(playlist_title: str = None, playlist_id: int = N
             try:
                 # Try fetching by ratingKey first
                 try:
-                    playlist = plex.fetchItem(playlist_id)
+                    playlist = _playlist_by_id(plex, playlist_id)
                 except:
                     # If that fails, try finding by key in all playlists
                     all_playlists = plex.playlists()
-                    playlist = next((p for p in all_playlists if p.ratingKey == playlist_id), None)
+                    playlist = next((p for p in all_playlists if str(p.ratingKey) == str(playlist_id)), None)
                 
                 if not playlist:
                     return json.dumps({"status": "error", "message": f"Playlist with ID '{playlist_id}' not found"}, indent=4)
@@ -369,16 +384,10 @@ async def playlist_copy_to_user(playlist_title: str = None, playlist_id: int = N
                 
             playlist = matching_playlists[0]
         
-        # Find the user
-        users = plex.myPlexAccount().users()
-        user = next((u for u in users if u.title.lower() == username.lower()), None)
-        
-        if not user:
-            return json.dumps({"status": "error", "message": f"User '{username}' not found"}, indent=4)
-        
-        # Copy the playlist
-        playlist.copyToUser(user=user)
-        
+        destination = server_for_user(admin, username=username)
+        items = [destination.fetchItem(item.ratingKey) for item in playlist.items()]
+        destination.createPlaylist(title=playlist.title, items=items)
+
         return json.dumps({
             "status": "success", 
             "message": f"Playlist '{playlist.title}' copied to user '{username}'"
@@ -387,17 +396,18 @@ async def playlist_copy_to_user(playlist_title: str = None, playlist_id: int = N
         return json.dumps({"status": "error", "message": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_add_to(playlist_title: str = None, playlist_id: int = None, item_titles: List[str] = None, item_ids: List[int] = None) -> str:
+async def playlist_add_to(playlist_title: str = None, playlist_id: int = None, item_titles: List[str] = None, item_ids: List[int] = None, username: str = None) -> str:
     """Add items to a playlist.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         playlist_title: Title of the playlist to add to (optional if playlist_id is provided)
         playlist_id: ID of the playlist to add to (optional if playlist_title is provided)
         item_titles: List of media titles to add to the playlist (optional if item_ids is provided)
         item_ids: List of media IDs to add to the playlist (optional if item_titles is provided)
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         
         # Validate that at least one identifier is provided
         if not playlist_id and not playlist_title:
@@ -415,11 +425,11 @@ async def playlist_add_to(playlist_title: str = None, playlist_id: int = None, i
             try:
                 # Try fetching by ratingKey first
                 try:
-                    playlist = plex.fetchItem(playlist_id)
+                    playlist = _playlist_by_id(plex, playlist_id)
                 except:
                     # If that fails, try finding by key in all playlists
                     all_playlists = plex.playlists()
-                    playlist = next((p for p in all_playlists if p.ratingKey == playlist_id), None)
+                    playlist = next((p for p in all_playlists if str(p.ratingKey) == str(playlist_id)), None)
                 
                 if not playlist:
                     return json.dumps({"error": f"Playlist with ID '{playlist_id}' not found"}, indent=4)
@@ -539,16 +549,17 @@ async def playlist_add_to(playlist_title: str = None, playlist_id: int = None, i
         return json.dumps({"error": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_remove_from(playlist_title: str = None, playlist_id: int = None, item_titles: List[str] = None) -> str:
+async def playlist_remove_from(playlist_title: str = None, playlist_id: int = None, item_titles: List[str] = None, username: str = None) -> str:
     """Remove items from a playlist.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         playlist_title: Title of the playlist to remove from (optional if playlist_id is provided)
         playlist_id: ID of the playlist to remove from (optional if playlist_title is provided)
         item_titles: List of media titles to remove from the playlist
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         
         # Validate that at least one identifier is provided
         if not playlist_id and not playlist_title:
@@ -565,11 +576,11 @@ async def playlist_remove_from(playlist_title: str = None, playlist_id: int = No
             try:
                 # Try fetching by ratingKey first
                 try:
-                    playlist = plex.fetchItem(playlist_id)
+                    playlist = _playlist_by_id(plex, playlist_id)
                 except:
                     # If that fails, try finding by key in all playlists
                     all_playlists = plex.playlists()
-                    playlist = next((p for p in all_playlists if p.ratingKey == playlist_id), None)
+                    playlist = next((p for p in all_playlists if str(p.ratingKey) == str(playlist_id)), None)
                 
                 if not playlist:
                     return json.dumps({"error": f"Playlist with ID '{playlist_id}' not found"}, indent=4)
@@ -648,15 +659,16 @@ async def playlist_remove_from(playlist_title: str = None, playlist_id: int = No
         return json.dumps({"error": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_delete(playlist_title: str = None, playlist_id: int = None) -> str:
+async def playlist_delete(playlist_title: str = None, playlist_id: int = None, username: str = None) -> str:
     """Delete a playlist.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         playlist_title: Title of the playlist to delete (optional if playlist_id is provided)
         playlist_id: ID of the playlist to delete (optional if playlist_title is provided)
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         
         # Validate that at least one identifier is provided
         if not playlist_id and not playlist_title:
@@ -670,11 +682,11 @@ async def playlist_delete(playlist_title: str = None, playlist_id: int = None) -
             try:
                 # Try fetching by ratingKey first
                 try:
-                    playlist = plex.fetchItem(playlist_id)
+                    playlist = _playlist_by_id(plex, playlist_id)
                 except:
                     # If that fails, try finding by key in all playlists
                     all_playlists = plex.playlists()
-                    playlist = next((p for p in all_playlists if p.ratingKey == playlist_id), None)
+                    playlist = next((p for p in all_playlists if str(p.ratingKey) == str(playlist_id)), None)
                 
                 if not playlist:
                     return json.dumps({"error": f"Playlist with ID '{playlist_id}' not found"}, indent=4)
@@ -720,10 +732,11 @@ async def playlist_delete(playlist_title: str = None, playlist_id: int = None) -
         return json.dumps({"error": str(e)}, indent=4)
 
 @mcp.tool()
-async def playlist_get_contents(playlist_title: str = None, playlist_id: int = None) -> str:
+async def playlist_get_contents(playlist_title: str = None, playlist_id: int = None, username: str = None) -> str:
     """Get the contents of a playlist.
     
     Args:
+        username: Optional Plex username or profile title. Omit for the configured account. Failed access returns an error.
         playlist_title: Title of the playlist to get contents of (optional if playlist_id is provided)
         playlist_id: ID of the playlist to get contents of (optional if playlist_title is provided)
         
@@ -731,7 +744,7 @@ async def playlist_get_contents(playlist_title: str = None, playlist_id: int = N
         JSON object containing the playlist contents
     """
     try:
-        plex = connect_to_plex()
+        plex = server_for_user(connect_to_plex(), username=username)
         
         # Validate that at least one identifier is provided
         if not playlist_id and not playlist_title:
@@ -743,18 +756,18 @@ async def playlist_get_contents(playlist_title: str = None, playlist_id: int = N
                 playlist = None
                 # Try fetching by ratingKey first
                 try:
-                    playlist = plex.fetchItem(playlist_id)
-                    print(playlist.items())
+                    playlist = _playlist_by_id(plex, playlist_id)
+
                 except:
                     # If that fails, try finding by key in all playlists
                     all_playlists = plex.playlists()
-                    playlist = next((p for p in all_playlists if p.ratingKey == playlist_id), None)
+                    playlist = next((p for p in all_playlists if str(p.ratingKey) == str(playlist_id)), None)
                 
                 if not playlist:
                     return json.dumps({"error": f"Playlist with ID '{playlist_id}' not found"}, indent=4)
                 
                 # Get playlist contents
-                print(playlist)
+
                 return get_playlist_contents(playlist)
             except Exception as e:
                 if "500" in str(e):
@@ -792,7 +805,7 @@ async def playlist_get_contents(playlist_title: str = None, playlist_id: int = N
 
 def get_playlist_contents(playlist):
     """Helper function to get formatted playlist contents."""
-    print(playlist)
+
     try:
         items = playlist.items()
         playlist_items = []
@@ -833,7 +846,163 @@ def get_playlist_contents(playlist):
             "items": playlist_items
         }
         
+        if getattr(playlist, "smart", False):
+            playlist_info["smart"] = True
+            playlist_info["definition"] = playlist.filters()
+
         # Return just the playlist info without status wrappers
         return json.dumps(playlist_info, indent=4)
     except Exception as e:
         return json.dumps({"error": f"Error formatting playlist contents: {str(e)}"}, indent=4)
+
+
+def _smart_playlist(plex, playlist_title, playlist_id):
+    if playlist_id is not None:
+        result = _playlist_by_id(plex, playlist_id)
+        if result is None:
+            raise ValueError("Playlist not found for the selected user")
+        return result
+    if not playlist_title:
+        raise ValueError("Provide playlist_id or playlist_title")
+    matches = [p for p in plex.playlists() if p.title.casefold() == playlist_title.casefold()]
+    if len(matches) != 1:
+        raise ValueError("Playlist title must match exactly one playlist; use playlist_list and supply playlist_id")
+    return matches[0]
+
+
+def _smart_result(playlist):
+    playlist.reload()
+    items = playlist.fetchItems(playlist.key + "/items", maxresults=20, container_size=20)
+    return {
+        "status": "success", "title": playlist.title, "playlist_id": playlist.ratingKey,
+        "smart": True, "definition": playlist.filters(), "item_count": playlist.leafCount,
+        "items": [{"title": i.title, "media_id": i.ratingKey, "type": i.type,
+                   "show": getattr(i, "grandparentTitle", None)} for i in items],
+        "preview_limit": 20,
+    }
+
+
+def _smart_error(exc):
+    message = str(exc) if isinstance(exc, (ValueError, BadRequest)) else "Plex smart playlist request failed"
+    return json.dumps({"status": "error", "message": message})
+
+
+@mcp.tool()
+async def playlist_get_smart_filter_options(library_name: str, field: Optional[str] = None,
+                                          libtype: Optional[str] = None, username: Optional[str] = None) -> str:
+    """Discover fields, operators, sort options or field choices for smart playlists.
+
+    Args:
+        library_name: Library to search.
+        field: Optional field whose available values should be listed, such as genre.
+        libtype: Search type; defaults to movie, episode or track for the library.
+            Use show to match show titles, or episode to match episode titles.
+        username: Optional Plex username or profile title; omit for the configured account.
+    """
+    def run():
+        plex = server_for_user(connect_to_plex(), username=username)
+        section = plex.library.section(library_name)
+        selected_type = libtype or section.METADATA_TYPE
+        section.getFilterType(selected_type)
+        if field:
+            choices = section.listFilterChoices(field, libtype=selected_type)
+            return {"library": section.title, "libtype": selected_type, "field": field,
+                    "choices": [{"title": c.title, "value": c.key} for c in choices]}
+        fields = [{"field": f.key, "title": f.title, "type": f.type,
+                   "operators": [o.key for o in section.listOperators(f.type)]}
+                  for f in section.listFields(libtype=selected_type)]
+        return {"library": section.title, "libtype": selected_type, "fields": fields,
+                "sorts": [{"field": f.key, "title": f.title, "defaultDirection": f.defaultDirection}
+                          for f in section.listSorts(libtype=selected_type)]}
+    try:
+        return json.dumps(await asyncio.to_thread(run))
+    except Exception as exc:
+        return _smart_error(exc)
+
+
+@mcp.tool()
+async def playlist_create_smart(playlist_title: str, library_name: str, filters: Optional[dict] = None,
+                                sort: Optional[str] = None, limit: Optional[int] = None,
+                                libtype: Optional[str] = None, summary: Optional[str] = None,
+                                username: Optional[str] = None) -> str:
+    """Create a saved library search that Plex keeps populated automatically.
+
+    Args:
+        playlist_title: New playlist title.
+        library_name: Library to search.
+        filters: Plex filters, e.g. {"year>>": 2000}, or {"title": "Band of Brothers"} with libtype show.
+        sort: Sort fields, e.g. year:desc. Discover valid fields with playlist_get_smart_filter_options.
+        limit: Positive maximum result count; omit for no limit.
+        libtype: Search type, defaulting to movie, episode or track. Show/artist searches produce playable episodes/tracks.
+        summary: Optional description.
+        username: Optional Plex username or profile title; omit for the configured account.
+
+    Returns the saved definition and up to 20 current items. Use playlist_get_contents for all items.
+    """
+    def run():
+        if limit is not None and limit <= 0:
+            raise ValueError("limit must be positive")
+        if not playlist_title.strip():
+            raise ValueError("playlist_title must not be empty")
+        plex = server_for_user(connect_to_plex(), username=username)
+        section = plex.library.section(library_name)
+        playlist = plex.createPlaylist(title=playlist_title, section=section, smart=True,
+                                       filters=filters, sort=sort, limit=limit,
+                                       libtype=libtype or section.METADATA_TYPE)
+        if summary is not None:
+            try:
+                playlist.editSummary(summary)
+            except Exception:
+                return {"status": "error", "message": "Playlist was created, but its summary could not be saved",
+                        "playlist_id": playlist.ratingKey, "created": True}
+        return _smart_result(playlist)
+    try:
+        return json.dumps(await asyncio.to_thread(run))
+    except Exception as exc:
+        return _smart_error(exc)
+
+
+@mcp.tool()
+async def playlist_edit_smart_filters(playlist_title: Optional[str] = None, playlist_id: Optional[int] = None,
+                                      filters: Optional[dict] = None, sort: Optional[str] = None,
+                                      limit: Optional[int] = None, libtype: Optional[str] = None,
+                                      username: Optional[str] = None) -> str:
+    """Edit a smart playlist while preserving settings you omit, including its search type.
+
+    Args:
+        playlist_title: Existing title, optional when playlist_id is supplied.
+        playlist_id: ID from playlist_list or playlist_create_smart.
+        filters: Replace filters; omit to preserve, or use {} to clear them.
+        sort: Replace sort order; omit to preserve, or use an empty string to clear it.
+        limit: Replace result limit; omit to preserve, or use 0 to remove it.
+        libtype: Change search type explicitly; omit to preserve show/episode/artist/track matching.
+        username: Optional Plex username or profile title; omit for the configured account.
+
+    Returns the saved definition and up to 20 current items. playlist_get_contents also returns the definition.
+    """
+    def run():
+        if limit is not None and limit < 0:
+            raise ValueError("limit must be nonnegative")
+        plex = server_for_user(connect_to_plex(), username=username)
+        playlist = _smart_playlist(plex, playlist_title, playlist_id)
+        if not playlist.smart:
+            raise ValueError("This playlist is not smart")
+        definition = playlist.filters()
+        section = playlist.section()
+        selected_type = libtype or definition.get("libtype")
+        if not selected_type:
+            raise ValueError("Cannot determine the saved search type; supply libtype explicitly")
+        # PlexAPI.updateFilters always uses section.METADATA_TYPE, losing show/artist semantics.
+        search_key = section._buildSearchKey(
+            libtype=selected_type,
+            filters=definition.get("filters") if filters is None else filters,
+            sort=definition.get("sort") if sort is None else (sort or None),
+            limit=definition.get("limit") if limit is None else (limit or None),
+        )
+        uri = plex._uriRoot() + search_key
+        plex.query(playlist.key + "/items" + utils.joinArgs({"uri": uri}), method=plex._session.put)
+        return _smart_result(playlist)
+    try:
+        return json.dumps(await asyncio.to_thread(run))
+    except Exception as exc:
+        return _smart_error(exc)
